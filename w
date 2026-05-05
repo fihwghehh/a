@@ -95,7 +95,7 @@ function Write-Section {
 }
 
 # ─────────────────────────────────────────────────────────────
-#  Step 1 helpers  (unchanged logic)
+#  Step 1 helpers
 # ─────────────────────────────────────────────────────────────
 function Get-PrologueBytes {
     param([int]$TargetPid)
@@ -136,7 +136,6 @@ function Find-ProcessExplorer {
 #  ADVANCED TAMPER CHECK FUNCTIONS  (Step 3)
 # ─────────────────────────────────────────────────────────────
 
-# The 8 critical Nt functions we verify
 $script:CriticalNtFunctions = @(
     "NtQuerySystemInformation",
     "NtQueryVirtualMemory",
@@ -149,216 +148,209 @@ $script:CriticalNtFunctions = @(
 )
 
 #------------------------------------------------------------
+# Helper: Parse ntdll.dll from disk and return a lookup table
+# of  functionName -> file offset.
+# FIX: Properly bounds-check every offset before calling
+#      BitConverter so we never hit ArgumentOutOfRangeException.
+#------------------------------------------------------------
+function Get-NtdllExportMap {
+    $ntdllPath = "$env:SystemRoot\System32\ntdll.dll"
+    $disk = [System.IO.File]::ReadAllBytes($ntdllPath)
+
+    $peOff      = [BitConverter]::ToInt32($disk, 0x3C)
+    $numSec     = [BitConverter]::ToInt16($disk, $peOff + 6)
+    $optSz      = [BitConverter]::ToInt16($disk, $peOff + 20)
+    $optOff     = $peOff + 24
+    $secBase    = $optOff + $optSz
+
+    # Check PE32+ (magic == 0x20B) vs PE32 (magic == 0x10B) so we
+    # read the export directory RVA from the right offset.
+    $magic      = [BitConverter]::ToUInt16($disk, $optOff)
+    $ddOffset   = if ($magic -eq 0x20B) { $optOff + 112 } else { $optOff + 96 }
+    $exportRVA  = [BitConverter]::ToUInt32($disk, $ddOffset)
+
+    # Build section table for RVA->file offset conversion
+    $sections = @()
+    for ($s = 0; $s -lt $numSec; $s++) {
+        $o = $secBase + ($s * 40)
+        $sections += [PSCustomObject]@{
+            VAddr = [BitConverter]::ToUInt32($disk, $o + 12)
+            VSize = [BitConverter]::ToUInt32($disk, $o + 8)
+            Raw   = [BitConverter]::ToUInt32($disk, $o + 20)
+            RSize = [BitConverter]::ToUInt32($disk, $o + 16)
+        }
+    }
+
+    function RvaToOff([uint32]$rva) {
+        foreach ($sec in $sections) {
+            $end = $sec.VAddr + [Math]::Max($sec.VSize, $sec.RSize)
+            if ($rva -ge $sec.VAddr -and $rva -lt $end) {
+                return [int]($sec.Raw + ($rva - $sec.VAddr))
+            }
+        }
+        return -1
+    }
+
+    $expOff = RvaToOff $exportRVA
+    if ($expOff -lt 0) { return @{} }
+
+    $numNames    = [BitConverter]::ToUInt32($disk, $expOff + 24)
+    $addrRVA     = [BitConverter]::ToUInt32($disk, $expOff + 28)
+    $nameRVA     = [BitConverter]::ToUInt32($disk, $expOff + 32)
+    $ordRVA      = [BitConverter]::ToUInt32($disk, $expOff + 36)
+
+    $addrOff = RvaToOff $addrRVA
+    $nameOff = RvaToOff $nameRVA
+    $ordOff  = RvaToOff $ordRVA
+
+    if ($addrOff -lt 0 -or $nameOff -lt 0 -or $ordOff -lt 0) { return @{} }
+
+    $map = @{}
+
+    for ($i = 0; $i -lt [int]$numNames; $i++) {
+        # FIX: guard every array access with a bounds check before reading
+        $nameEntryOff = $nameOff + ($i * 4)
+        if (($nameEntryOff + 4) -gt $disk.Length) { continue }
+
+        $fnNameRVA = [BitConverter]::ToUInt32($disk, $nameEntryOff)
+        $fnNameOff = RvaToOff $fnNameRVA
+        if ($fnNameOff -lt 0 -or $fnNameOff -ge $disk.Length) { continue }
+
+        # Read null-terminated name safely
+        $end = $fnNameOff
+        while ($end -lt $disk.Length -and $disk[$end] -ne 0) { $end++ }
+        if ($end -ge $disk.Length) { continue }
+        $fnName = [System.Text.Encoding]::ASCII.GetString($disk, $fnNameOff, $end - $fnNameOff)
+
+        $ordEntryOff = $ordOff + ($i * 2)
+        if (($ordEntryOff + 2) -gt $disk.Length) { continue }
+        $ord = [BitConverter]::ToUInt16($disk, $ordEntryOff)
+
+        $addrEntryOff = $addrOff + ($ord * 4)
+        if (($addrEntryOff + 4) -gt $disk.Length) { continue }
+        $fnRVA = [BitConverter]::ToUInt32($disk, $addrEntryOff)
+        $fnOff = RvaToOff $fnRVA
+        if ($fnOff -lt 0) { continue }
+
+        $map[$fnName] = [PSCustomObject]@{ FileOffset = $fnOff; RVA = $fnRVA }
+    }
+
+    return $map
+}
+
+#------------------------------------------------------------
 # 1. NTDLL Tamper / Hook Check  — 32-byte deep scan vs disk
 #------------------------------------------------------------
 function Invoke-NtdllHookCheck {
     $output = @()
     $output += "INFO: Scanning $($script:CriticalNtFunctions.Count) critical Nt functions (32-byte deep scan vs disk)..."
 
-    # Locate ntdll on disk
-    $ntdllDiskPath = "$env:SystemRoot\System32\ntdll.dll"
-    if (-not (Test-Path $ntdllDiskPath)) {
-        $output += "FAILURE: ntdll.dll not found on disk at expected path."
-        return $output
-    }
-
-    # Read the in-memory ntdll module base for the current process
-    $ntdllModule = [Mem]::GetModuleHandle("ntdll.dll")
-    if ($ntdllModule -eq [IntPtr]::Zero) {
+    $ntdllPath = "$env:SystemRoot\System32\ntdll.dll"
+    $ntdllBase = [Mem]::GetModuleHandle("ntdll.dll")
+    if ($ntdllBase -eq [IntPtr]::Zero) {
         $output += "FAILURE: Could not get ntdll.dll module handle."
         return $output
     }
 
-    # Load disk bytes for comparison
-    try {
-        $diskBytes = [System.IO.File]::ReadAllBytes($ntdllDiskPath)
-    } catch {
-        $output += "FAILURE: Could not read ntdll.dll from disk: $($_.Exception.Message)"
-        return $output
-    }
+    try { $disk = [System.IO.File]::ReadAllBytes($ntdllPath) }
+    catch { $output += "FAILURE: Could not read ntdll.dll from disk: $($_.Exception.Message)"; return $output }
 
-    # Parse the PE headers to find the .text section offset
-    # MZ header check
-    if ($diskBytes[0] -ne 0x4D -or $diskBytes[1] -ne 0x5A) {
-        $output += "FAILURE: ntdll.dll on disk has invalid MZ header."
-        return $output
-    }
+    try { $exportMap = Get-NtdllExportMap }
+    catch { $output += "FAILURE: Export map parse failed: $($_.Exception.Message)"; return $output }
 
-    $peOffset    = [BitConverter]::ToInt32($diskBytes, 0x3C)
-    $textRVA     = 0
-    $textRawOff  = 0
-
-    try {
-        # Number of sections
-        $numSections = [BitConverter]::ToInt16($diskBytes, $peOffset + 6)
-        $optHdrSize  = [BitConverter]::ToInt16($diskBytes, $peOffset + 20)
-        $sectionBase = $peOffset + 24 + $optHdrSize
-
-        for ($s = 0; $s -lt $numSections; $s++) {
-            $off  = $sectionBase + ($s * 40)
-            $name = [System.Text.Encoding]::ASCII.GetString($diskBytes, $off, 8).TrimEnd([char]0)
-            if ($name -eq ".text") {
-                $textRVA    = [BitConverter]::ToInt32($diskBytes, $off + 12)
-                $textRawOff = [BitConverter]::ToInt32($diskBytes, $off + 20)
-                break
-            }
-        }
-    } catch {
-        $output += "WARNING: PE section parse error: $($_.Exception.Message)"
-    }
-
-    $selfPid = [System.Diagnostics.Process]::GetCurrentProcess().Id
+    $selfPid    = [System.Diagnostics.Process]::GetCurrentProcess().Id
     $selfHandle = [Mem]::OpenProcess(0x0010, $false, $selfPid)
+    $clean = 0; $hooked = 0
 
-    $cleanCount  = 0
-    $hookedCount = 0
-
-    foreach ($funcName in $script:CriticalNtFunctions) {
-        $funcAddr = [Mem]::GetProcAddress($ntdllModule, $funcName)
-        if ($funcAddr -eq [IntPtr]::Zero) {
-            $output += "WARNING: Could not locate $funcName in ntdll."
+    foreach ($fn in $script:CriticalNtFunctions) {
+        if (-not $exportMap.ContainsKey($fn)) {
+            $output += "WARNING: $fn not found in export table."
             continue
         }
 
-        # Read 32 bytes from memory
-        $memBuf  = New-Object byte[] 32
-        $read    = 0
-        $readOk  = $false
+        $fnRVA   = $exportMap[$fn].RVA
+        $fnOff   = $exportMap[$fn].FileOffset
+        $memAddr = [IntPtr]::new($ntdllBase.ToInt64() + [int64]$fnRVA)
 
-        if ($selfHandle -ne [IntPtr]::Zero) {
-            $readOk = [Mem]::ReadProcessMemory($selfHandle, $funcAddr, $memBuf, 32, [ref]$read)
-        }
+        $memBuf = New-Object byte[] 32
+        $read   = 0
+        $ok     = [Mem]::ReadProcessMemory($selfHandle, $memAddr, $memBuf, 32, [ref]$read)
 
-        if (-not $readOk -or $read -lt 32) {
-            $output += "WARNING: Could not read memory for $funcName."
+        if (-not $ok -or $read -lt 32) {
+            $output += "WARNING: Could not read memory for $fn."
             continue
         }
 
-        # Compute the RVA of this function relative to ntdll base
-        $funcRVA    = [Int64]$funcAddr.ToInt64() - [Int64]$ntdllModule.ToInt64()
-        $diskOffset = $textRawOff + ($funcRVA - $textRVA)
+        # Check hook patterns first
+        $hookType = ""
+        if     ($memBuf[0] -eq 0xE9)                                   { $hookType = "JMP rel32" }
+        elseif ($memBuf[0] -eq 0xFF -and $memBuf[1] -eq 0x25)         { $hookType = "JMP [mem]" }
+        elseif ($memBuf[0] -eq 0xCC)                                   { $hookType = "INT3" }
+        elseif ($memBuf[0] -eq 0xEB)                                   { $hookType = "SHORT JMP" }
 
-        $mismatch = $false
-        $hookByte = ""
+        if ($hookType) {
+            $output += "FAILURE: $fn is HOOKED — $hookType detected at prologue."
+            $hooked++
+            continue
+        }
 
-        # Check for hook stubs in first few bytes
-        if ($memBuf[0] -eq 0xE9)                                                    { $mismatch = $true; $hookByte = "JMP rel32" }
-        elseif ($memBuf[0] -eq 0xFF -and $memBuf[1] -eq 0x25)                      { $mismatch = $true; $hookByte = "JMP [mem]" }
-        elseif ($memBuf[0] -eq 0xCC)                                                { $mismatch = $true; $hookByte = "INT3 breakpoint" }
-        elseif ($memBuf[0] -eq 0xEB)                                                { $mismatch = $true; $hookByte = "SHORT JMP" }
-        elseif ($diskOffset -ge 0 -and ($diskOffset + 32) -le $diskBytes.Length) {
-            # Compare all 32 bytes against the on-disk copy
+        # Byte-for-byte comparison vs disk
+        $mismatch = $false; $mismatchDetail = ""
+        if (($fnOff + 32) -le $disk.Length) {
             for ($b = 0; $b -lt 32; $b++) {
-                if ($memBuf[$b] -ne $diskBytes[$diskOffset + $b]) {
+                if ($memBuf[$b] -ne $disk[$fnOff + $b]) {
                     $mismatch = $true
-                    $hookByte = "byte[$b] mem=0x$('{0:X2}' -f $memBuf[$b]) disk=0x$('{0:X2}' -f $diskBytes[$diskOffset + $b])"
+                    $mismatchDetail = "byte[$b] mem=0x$('{0:X2}' -f $memBuf[$b]) disk=0x$('{0:X2}' -f $disk[$fnOff + $b])"
                     break
                 }
             }
         }
 
         if ($mismatch) {
-            $output += "FAILURE: $funcName is HOOKED/PATCHED — $hookByte"
-            $hookedCount++
+            $output += "FAILURE: $fn is PATCHED — $mismatchDetail"
+            $hooked++
         } else {
-            $output += "SUCCESS: $funcName is clean (32-byte scan matches disk)."
-            $cleanCount++
+            $output += "SUCCESS: $fn is clean (32-byte scan matches disk)."
+            $clean++
         }
     }
 
     if ($selfHandle -ne [IntPtr]::Zero) { [Mem]::CloseHandle($selfHandle) | Out-Null }
-
-    $output += "INFO: Hook scan complete — $cleanCount clean, $hookedCount hooked."
+    $output += "INFO: Hook scan complete — $clean clean, $hooked hooked."
     return $output
 }
 
 #------------------------------------------------------------
 # 2. Direct Syscalls — SSN Resolver
-#    Reads SSN directly from ntdll on disk (immune to hooks)
+#    FIX: Uses shared Get-NtdllExportMap (bounds-safe)
+#         instead of the inline parser that was crashing.
 #------------------------------------------------------------
 function Invoke-SSNResolver {
     $output = @()
     $output += "INFO: Resolving syscall numbers (SSNs) directly from disk..."
 
-    $ntdllDiskPath = "$env:SystemRoot\System32\ntdll.dll"
-    if (-not (Test-Path $ntdllDiskPath)) {
-        $output += "FAILURE: ntdll.dll not found on disk."
-        return $output
-    }
-
     try {
-        $diskBytes = [System.IO.File]::ReadAllBytes($ntdllDiskPath)
+        $disk      = [System.IO.File]::ReadAllBytes("$env:SystemRoot\System32\ntdll.dll")
+        $exportMap = Get-NtdllExportMap
     } catch {
-        $output += "FAILURE: Could not read ntdll.dll: $($_.Exception.Message)"
+        $output += "FAILURE: Could not parse ntdll.dll: $($_.Exception.Message)"
         return $output
     }
-
-    # Parse Export Directory from PE on disk
-    $peOffset      = [BitConverter]::ToInt32($diskBytes, 0x3C)
-    $optHdrOffset  = $peOffset + 24
-
-    # DataDirectory[0] = Export Table (RVA, size)
-    $exportDirRVA  = [BitConverter]::ToInt32($diskBytes, $optHdrOffset + 16 + 0)
-
-    $numSections   = [BitConverter]::ToInt16($diskBytes, $peOffset + 6)
-    $optHdrSize    = [BitConverter]::ToInt16($diskBytes, $peOffset + 20)
-    $sectionBase   = $peOffset + 24 + $optHdrSize
-
-    # Helper: RVA → file offset using section headers
-    function RvaToOffset($rva) {
-        for ($s = 0; $s -lt $numSections; $s++) {
-            $off      = $sectionBase + ($s * 40)
-            $secRVA   = [BitConverter]::ToInt32($diskBytes, $off + 12)
-            $secSize  = [BitConverter]::ToInt32($diskBytes, $off + 16)
-            $secRaw   = [BitConverter]::ToInt32($diskBytes, $off + 20)
-            if ($rva -ge $secRVA -and $rva -lt ($secRVA + $secSize)) {
-                return $secRaw + ($rva - $secRVA)
-            }
-        }
-        return -1
-    }
-
-    $exportOff        = RvaToOffset $exportDirRVA
-    $numFunctions     = [BitConverter]::ToInt32($diskBytes, $exportOff + 20)
-    $numNames         = [BitConverter]::ToInt32($diskBytes, $exportOff + 24)
-    $addressTableRVA  = [BitConverter]::ToInt32($diskBytes, $exportOff + 28)
-    $nameTableRVA     = [BitConverter]::ToInt32($diskBytes, $exportOff + 32)
-    $ordinalTableRVA  = [BitConverter]::ToInt32($diskBytes, $exportOff + 36)
-
-    $addressOff  = RvaToOffset $addressTableRVA
-    $nameOff     = RvaToOffset $nameTableRVA
-    $ordinalOff  = RvaToOffset $ordinalTableRVA
 
     $ssnMap = @{}
+    foreach ($kv in $exportMap.GetEnumerator()) {
+        $fn  = $kv.Key
+        $off = $kv.Value.FileOffset
+        if (-not ($fn -like "Nt*")) { continue }
+        if (($off + 8) -gt $disk.Length) { continue }
 
-    for ($i = 0; $i -lt $numNames; $i++) {
-        $nameRVA  = [BitConverter]::ToInt32($diskBytes, $nameOff + ($i * 4))
-        $nameFileOff = RvaToOffset $nameRVA
-        if ($nameFileOff -lt 0) { continue }
-
-        # Read null-terminated name
-        $nameChars = @()
-        $p = $nameFileOff
-        while ($p -lt $diskBytes.Length -and $diskBytes[$p] -ne 0) {
-            $nameChars += [char]$diskBytes[$p]
-            $p++
-        }
-        $exportName = -join $nameChars
-
-        if (-not ($exportName -like "Nt*")) { continue }
-
-        $ordinal   = [BitConverter]::ToInt16($diskBytes, $ordinalOff + ($i * 2))
-        $funcRVA   = [BitConverter]::ToInt32($diskBytes, $addressOff + ($ordinal * 4))
-        $funcOff   = RvaToOffset $funcRVA
-        if ($funcOff -lt 0 -or ($funcOff + 5) -ge $diskBytes.Length) { continue }
-
-        # Syscall stub pattern: 4C 8B D1 B8 <SSN lo> <SSN hi> ...
-        if ($diskBytes[$funcOff]     -eq 0x4C -and
-            $diskBytes[$funcOff + 1] -eq 0x8B -and
-            $diskBytes[$funcOff + 2] -eq 0xD1 -and
-            $diskBytes[$funcOff + 3] -eq 0xB8) {
-            $ssn = [BitConverter]::ToUInt16($diskBytes, $funcOff + 4)
-            $ssnMap[$exportName] = $ssn
+        # Standard syscall stub: 4C 8B D1  mov r10,rcx
+        #                         B8 xx xx  mov eax, SSN
+        if ($disk[$off]     -eq 0x4C -and
+            $disk[$off + 1] -eq 0x8B -and
+            $disk[$off + 2] -eq 0xD1 -and
+            $disk[$off + 3] -eq 0xB8) {
+            $ssnMap[$fn] = [BitConverter]::ToUInt16($disk, $off + 4)
         }
     }
 
@@ -367,7 +359,6 @@ function Invoke-SSNResolver {
         return $output
     }
 
-    # Report SSNs for critical functions
     foreach ($fn in $script:CriticalNtFunctions) {
         if ($ssnMap.ContainsKey($fn)) {
             $output += "SUCCESS: $fn SSN = 0x$('{0:X2}' -f $ssnMap[$fn]) (disk-resolved, hook-immune)."
@@ -376,28 +367,24 @@ function Invoke-SSNResolver {
         }
     }
 
-    # Cross-check: compare disk SSN vs what's in memory (detect SSN stomping)
-    $ntdllModule = [Mem]::GetModuleHandle("ntdll.dll")
-    $selfPid     = [System.Diagnostics.Process]::GetCurrentProcess().Id
-    $selfHandle  = [Mem]::OpenProcess(0x0010, $false, $selfPid)
-    $stomped     = 0
+    # Cross-check: compare disk SSN vs memory SSN (detect SSN stomping)
+    $ntdllBase  = [Mem]::GetModuleHandle("ntdll.dll")
+    $selfPid    = [System.Diagnostics.Process]::GetCurrentProcess().Id
+    $selfHandle = [Mem]::OpenProcess(0x0010, $false, $selfPid)
+    $stomped    = 0
 
-    if ($ntdllModule -ne [IntPtr]::Zero -and $selfHandle -ne [IntPtr]::Zero) {
+    if ($ntdllBase -ne [IntPtr]::Zero -and $selfHandle -ne [IntPtr]::Zero) {
         foreach ($fn in $script:CriticalNtFunctions) {
-            if (-not $ssnMap.ContainsKey($fn)) { continue }
-            $funcAddr = [Mem]::GetProcAddress($ntdllModule, $fn)
-            if ($funcAddr -eq [IntPtr]::Zero) { continue }
-
-            $buf  = New-Object byte[] 8
-            $read = 0
-            $ok   = [Mem]::ReadProcessMemory($selfHandle, $funcAddr, $buf, 8, [ref]$read)
+            if (-not $ssnMap.ContainsKey($fn) -or -not $exportMap.ContainsKey($fn)) { continue }
+            $memAddr = [IntPtr]::new($ntdllBase.ToInt64() + [int64]$exportMap[$fn].RVA)
+            $buf = New-Object byte[] 8; $read = 0
+            $ok  = [Mem]::ReadProcessMemory($selfHandle, $memAddr, $buf, 8, [ref]$read)
             if (-not $ok -or $read -lt 6) { continue }
 
-            # Check if the B8 (MOV EAX, ssn) byte is still in place and SSN matches
             if ($buf[3] -eq 0xB8) {
                 $memSSN = [BitConverter]::ToUInt16($buf, 4)
                 if ($memSSN -ne $ssnMap[$fn]) {
-                    $output += "FAILURE: $fn SSN STOMPED — disk=0x$('{0:X2}' -f $ssnMap[$fn]) memory=0x$('{0:X2}' -f $memSSN)"
+                    $output += "FAILURE: $fn SSN STOMPED — disk=0x$('{0:X2}' -f $ssnMap[$fn]) mem=0x$('{0:X2}' -f $memSSN)"
                     $stomped++
                 }
             }
@@ -414,12 +401,23 @@ function Invoke-SSNResolver {
 
 #------------------------------------------------------------
 # 3. Heuristic Memory Scan
-#    Scans all running processes for suspicious executable
-#    private memory regions (MEM_PRIVATE + PAGE_EXECUTE_*)
+#    FIX: Only scans Process Explorer (the target), not every
+#         process on the system. Chrome/Discord/Spotify all use
+#         JIT which legitimately creates private executable
+#         regions — scanning them creates hundreds of false
+#         positives and makes the score meaningless.
 #------------------------------------------------------------
 function Invoke-HeuristicMemoryScan {
+    param([System.Diagnostics.Process]$TargetProc)
+
     $output = @()
-    $output += "INFO: Scanning processes for suspicious executable private memory..."
+
+    if (-not $TargetProc) {
+        $output += "FAILURE: No target process provided for memory scan."
+        return $output
+    }
+
+    $output += "INFO: Scanning $($TargetProc.ProcessName) (PID $($TargetProc.Id)) for suspicious executable private memory..."
 
     $PAGE_EXECUTE           = 0x10
     $PAGE_EXECUTE_READ      = 0x20
@@ -427,58 +425,45 @@ function Invoke-HeuristicMemoryScan {
     $PAGE_EXECUTE_WRITECOPY = 0x80
     $MEM_PRIVATE            = 0x20000
     $MEM_COMMIT             = 0x1000
+    $execProtections        = @($PAGE_EXECUTE, $PAGE_EXECUTE_READ, $PAGE_EXECUTE_READWRITE, $PAGE_EXECUTE_WRITECOPY)
 
-    $execProtections = @($PAGE_EXECUTE, $PAGE_EXECUTE_READ, $PAGE_EXECUTE_READWRITE, $PAGE_EXECUTE_WRITECOPY)
-
-    $suspicious = @()
-    $scanned    = 0
-
-    $processes = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Id -gt 4 }
-
-    foreach ($proc in $processes) {
-        $handle = [Mem]::OpenProcess(0x0410, $false, $proc.Id)   # PROCESS_VM_READ | PROCESS_QUERY_INFORMATION
-        if ($handle -eq [IntPtr]::Zero) { continue }
-
-        $scanned++
-        $addr    = [IntPtr]::Zero
-        $mbi     = New-Object MEMORY_BASIC_INFORMATION
-        $mbiSize = [System.Runtime.InteropServices.Marshal]::SizeOf($mbi)
-
-        while ($true) {
-            $ret = [Mem]::VirtualQueryEx($handle, $addr, [ref]$mbi, [uint32]$mbiSize)
-            if ($ret -eq [IntPtr]::Zero) { break }
-
-            if ($mbi.State -eq $MEM_COMMIT -and
-                $mbi.Type  -eq $MEM_PRIVATE -and
-                $execProtections -contains $mbi.Protect) {
-
-                $regionSize = $mbi.RegionSize.ToInt64()
-
-                # Heuristic: ignore very small stubs (<= 4 KB) which may be legitimate trampolines,
-                # flag anything >= 4 KB of private executable memory as suspicious
-                if ($regionSize -ge 4096) {
-                    $suspicious += "FAILURE: PID=$($proc.Id) ($($proc.ProcessName)) — Private executable region @ 0x$('{0:X}' -f $mbi.BaseAddress.ToInt64()) size=$('{0:X}' -f $regionSize)h protect=0x$('{0:X2}' -f $mbi.Protect)"
-                }
-            }
-
-            # Advance to next region
-            try {
-                $next = $mbi.BaseAddress.ToInt64() + $mbi.RegionSize.ToInt64()
-                $addr = [IntPtr]::new($next)
-                if ($next -le 0 -or $next -ge [Int64]::MaxValue) { break }
-            } catch { break }
-        }
-
-        [Mem]::CloseHandle($handle) | Out-Null
+    $handle = [Mem]::OpenProcess(0x0410, $false, $TargetProc.Id)
+    if ($handle -eq [IntPtr]::Zero) {
+        $output += "FAILURE: Could not open Process Explorer for memory scan."
+        return $output
     }
 
-    $output += "INFO: Scanned $scanned accessible processes."
+    $suspicious = @()
+    $addr       = [IntPtr]::Zero
+    $mbi        = New-Object MEMORY_BASIC_INFORMATION
+    $mbiSize    = [System.Runtime.InteropServices.Marshal]::SizeOf($mbi)
+
+    while ($true) {
+        $ret = [Mem]::VirtualQueryEx($handle, $addr, [ref]$mbi, [uint32]$mbiSize)
+        if ($ret -eq [IntPtr]::Zero) { break }
+
+        if ($mbi.State    -eq $MEM_COMMIT   -and
+            $mbi.Type     -eq $MEM_PRIVATE  -and
+            ($execProtections -contains $mbi.Protect)) {
+
+            $size = $mbi.RegionSize.ToInt64()
+            $suspicious += "FAILURE: Private executable region @ 0x$('{0:X}' -f $mbi.BaseAddress.ToInt64()) size=$('{0:X}' -f $size)h protect=0x$('{0:X2}' -f $mbi.Protect)"
+        }
+
+        try {
+            $next = $mbi.BaseAddress.ToInt64() + $mbi.RegionSize.ToInt64()
+            if ($next -le 0 -or $next -ge [Int64]::MaxValue) { break }
+            $addr = [IntPtr]::new($next)
+        } catch { break }
+    }
+
+    [Mem]::CloseHandle($handle) | Out-Null
 
     if ($suspicious.Count -eq 0) {
-        $output += "SUCCESS: No suspicious executable private memory detected."
+        $output += "SUCCESS: No suspicious executable private memory detected in Process Explorer."
     } else {
         foreach ($s in $suspicious) { $output += $s }
-        $output += "WARNING: $($suspicious.Count) suspicious region(s) found — manual review recommended."
+        $output += "WARNING: $($suspicious.Count) suspicious region(s) found in Process Explorer — possible injection."
     }
 
     return $output
@@ -486,50 +471,36 @@ function Invoke-HeuristicMemoryScan {
 
 #------------------------------------------------------------
 # 4. NTDLL .text Section Integrity
-#    Reads the entire in-memory .text section and compares
-#    it byte-for-byte against the on-disk copy
+#    Byte-for-byte compare of in-memory .text vs disk
 #------------------------------------------------------------
 function Invoke-NtdllTextIntegrity {
     $output = @()
 
-    $ntdllDiskPath = "$env:SystemRoot\System32\ntdll.dll"
-    if (-not (Test-Path $ntdllDiskPath)) {
-        $output += "FAILURE: ntdll.dll not found on disk."
-        return $output
-    }
+    $ntdllPath = "$env:SystemRoot\System32\ntdll.dll"
+    try { $disk = [System.IO.File]::ReadAllBytes($ntdllPath) }
+    catch { $output += "FAILURE: Could not read ntdll.dll: $($_.Exception.Message)"; return $output }
 
-    try {
-        $diskBytes = [System.IO.File]::ReadAllBytes($ntdllDiskPath)
-    } catch {
-        $output += "FAILURE: Could not read ntdll.dll from disk: $($_.Exception.Message)"
-        return $output
-    }
-
-    $ntdllModule = [Mem]::GetModuleHandle("ntdll.dll")
-    if ($ntdllModule -eq [IntPtr]::Zero) {
+    $ntdllBase = [Mem]::GetModuleHandle("ntdll.dll")
+    if ($ntdllBase -eq [IntPtr]::Zero) {
         $output += "FAILURE: Could not get ntdll module handle."
         return $output
     }
 
-    # Parse .text section from disk PE
-    $peOffset    = [BitConverter]::ToInt32($diskBytes, 0x3C)
-    $numSections = [BitConverter]::ToInt16($diskBytes, $peOffset + 6)
-    $optHdrSize  = [BitConverter]::ToInt16($diskBytes, $peOffset + 20)
-    $sectionBase = $peOffset + 24 + $optHdrSize
+    $peOff   = [BitConverter]::ToInt32($disk, 0x3C)
+    $numSec  = [BitConverter]::ToInt16($disk, $peOff + 6)
+    $optSz   = [BitConverter]::ToInt16($disk, $peOff + 20)
+    $secBase = $peOff + 24 + $optSz
 
-    $textRVA     = 0
-    $textVirtSz  = 0
-    $textRawOff  = 0
-    $textRawSz   = 0
+    $textRVA = 0; $textRawOff = 0; $textRawSz = 0; $textVirtSz = 0
 
-    for ($s = 0; $s -lt $numSections; $s++) {
-        $off  = $sectionBase + ($s * 40)
-        $name = [System.Text.Encoding]::ASCII.GetString($diskBytes, $off, 8).TrimEnd([char]0)
+    for ($s = 0; $s -lt $numSec; $s++) {
+        $o    = $secBase + ($s * 40)
+        $name = [System.Text.Encoding]::ASCII.GetString($disk, $o, 8).TrimEnd([char]0)
         if ($name -eq ".text") {
-            $textVirtSz = [BitConverter]::ToInt32($diskBytes, $off + 8)
-            $textRVA    = [BitConverter]::ToInt32($diskBytes, $off + 12)
-            $textRawSz  = [BitConverter]::ToInt32($diskBytes, $off + 16)
-            $textRawOff = [BitConverter]::ToInt32($diskBytes, $off + 20)
+            $textVirtSz = [BitConverter]::ToInt32($disk, $o + 8)
+            $textRVA    = [BitConverter]::ToInt32($disk, $o + 12)
+            $textRawSz  = [BitConverter]::ToInt32($disk, $o + 16)
+            $textRawOff = [BitConverter]::ToInt32($disk, $o + 20)
             break
         }
     }
@@ -542,54 +513,44 @@ function Invoke-NtdllTextIntegrity {
     $compareSize = [Math]::Min($textRawSz, $textVirtSz)
     $output += "INFO: Verifying ntdll .text section ($compareSize bytes) against disk..."
 
-    # Read the in-memory .text section
     $selfPid    = [System.Diagnostics.Process]::GetCurrentProcess().Id
     $selfHandle = [Mem]::OpenProcess(0x0010, $false, $selfPid)
-
     if ($selfHandle -eq [IntPtr]::Zero) {
         $output += "FAILURE: Could not open own process for memory read."
         return $output
     }
 
-    $memTextAddr = [IntPtr]::new($ntdllModule.ToInt64() + $textRVA)
-    $chunkSize   = 65536   # 64 KB chunks to avoid huge single allocations
-    $offset      = 0
-    $mismatches  = 0
-    $firstMismatch = -1
+    $textBaseAddr = [IntPtr]::new($ntdllBase.ToInt64() + $textRVA)
+    $chunkSize    = 65536
+    $offset       = 0
+    $mismatches   = 0
+    $firstMiss    = -1
 
     while ($offset -lt $compareSize) {
-        $remaining = $compareSize - $offset
-        $toRead    = [Math]::Min($chunkSize, $remaining)
-
-        $memChunk  = New-Object byte[] $toRead
+        $toRead    = [Math]::Min($chunkSize, $compareSize - $offset)
+        $chunk     = New-Object byte[] $toRead
         $read      = 0
-        $chunkAddr = [IntPtr]::new($memTextAddr.ToInt64() + $offset)
-        $readOk    = [Mem]::ReadProcessMemory($selfHandle, $chunkAddr, $memChunk, $toRead, [ref]$read)
-
-        if (-not $readOk -or $read -eq 0) {
-            $output += "WARNING: Could not read memory chunk at offset $offset."
-            $offset += $toRead
-            continue
-        }
+        $chunkAddr = [IntPtr]::new($textBaseAddr.ToInt64() + $offset)
+        $ok        = [Mem]::ReadProcessMemory($selfHandle, $chunkAddr, $chunk, $toRead, [ref]$read)
+        if (-not $ok -or $read -eq 0) { $offset += $toRead; continue }
 
         for ($b = 0; $b -lt $read; $b++) {
-            $diskIdx = $textRawOff + $offset + $b
-            if ($diskIdx -ge $diskBytes.Length) { break }
-            if ($memChunk[$b] -ne $diskBytes[$diskIdx]) {
+            $di = $textRawOff + $offset + $b
+            if ($di -ge $disk.Length) { break }
+            if ($chunk[$b] -ne $disk[$di]) {
                 $mismatches++
-                if ($firstMismatch -lt 0) { $firstMismatch = $offset + $b }
+                if ($firstMiss -lt 0) { $firstMiss = $offset + $b }
             }
         }
-
         $offset += $toRead
     }
 
     [Mem]::CloseHandle($selfHandle) | Out-Null
 
     if ($mismatches -eq 0) {
-        $output += "SUCCESS: ntdll .text section clean — $compareSize bytes verified against disk. No patches detected."
+        $output += "SUCCESS: ntdll .text section clean ($compareSize bytes verified against disk). No patches detected."
     } else {
-        $output += "FAILURE: ntdll .text section MODIFIED — $mismatches byte(s) differ from disk (first mismatch at offset 0x$('{0:X}' -f $firstMismatch))."
+        $output += "FAILURE: ntdll .text MODIFIED — $mismatches byte(s) differ (first at offset 0x$('{0:X}' -f $firstMiss))."
     }
 
     return $output
@@ -617,9 +578,9 @@ if ($cpu.NumberOfCores -ge 4 -and $cpu.MaxClockSpeed -ge 2500) {
 }
 Write-Host ""
 
-$gpu       = Get-WmiObject Win32_VideoController | Select-Object -First 1
-$gpuName   = $gpu.Name
-$goodGPUs  = @("RTX 30","RTX 40","RX 6000","RX 7000")
+$gpu      = Get-WmiObject Win32_VideoController | Select-Object -First 1
+$gpuName  = $gpu.Name
+$goodGPUs = @("RTX 30","RTX 40","RX 6000","RX 7000")
 $gpuIsGood = $false
 foreach ($kw in $goodGPUs) { if ($gpuName -like "*$kw*") { $gpuIsGood = $true; break } }
 
@@ -802,22 +763,21 @@ try {
         if ($s.Hotkey) {
             $foundHotkeys = $true
             $target = $s.TargetPath
-            $sigStatus = "N/A"; $isVerified = $false; $signer = $null
+            $sigStatus = "N/A"; $isVerified = $false
             if ($target -and (Test-Path $target) -and ([System.IO.Path]::GetExtension($target) -ieq ".exe")) {
                 try {
                     $sig = Get-AuthenticodeSignature -FilePath $target
                     $sigStatus  = $sig.Status
                     $isVerified = ($sig.Status -eq 'Valid')
-                    if ($sig.SignerCertificate) { $signer = $sig.SignerCertificate.Subject }
                 } catch { $sigStatus = "Error" }
             } elseif (-not $target) { $sigStatus = "NoTarget" }
             elseif (-not (Test-Path $target)) { $sigStatus = "MissingTarget" }
             else { $sigStatus = "NonExeTarget" }
 
             if ($isVerified) {
-                $shortcutHotkeyOutput += "SUCCESS: Hotkey shortcut '$($_.Name)' | Hotkey=$($s.Hotkey) | Verified=True | Status=$sigStatus | Target=$target"
+                $shortcutHotkeyOutput += "SUCCESS: Hotkey '$($_.Name)' | Hotkey=$($s.Hotkey) | Verified=True | Target=$target"
             } else {
-                $shortcutHotkeyOutput += "FAILURE: Hotkey shortcut '$($_.Name)' | Hotkey=$($s.Hotkey) | Verified=False | Status=$sigStatus | Target=$target"
+                $shortcutHotkeyOutput += "FAILURE: Hotkey '$($_.Name)' | Hotkey=$($s.Hotkey) | Verified=False | Status=$sigStatus | Target=$target"
             }
         }
     }
@@ -835,10 +795,10 @@ Write-Section "Shortcut Hotkeys" $shortcutHotkeyOutput
 
 $allResults = $modulesOutput + $windowsOutput + $memoryIntegrityOutput + $defenderOutput +
               $exclusionsOutput + $threatsOutput + $powershellSigOutput + $shortcutHotkeyOutput
-$total   = ($allResults | Where-Object { $_ -match '^(SUCCESS|FAILURE|WARNING)' }).Count
-$success = ($allResults | Where-Object { $_ -match '^SUCCESS' }).Count
-$rate    = if ($total -gt 0) { [math]::Round(($success / $total) * 100, 0) } else { 0 }
-$rateColor = if ($rate -eq 100) { "Green" } else { "Red" }
+$total      = ($allResults | Where-Object { $_ -match '^(SUCCESS|FAILURE|WARNING)' }).Count
+$success    = ($allResults | Where-Object { $_ -match '^SUCCESS' }).Count
+$rate       = if ($total -gt 0) { [math]::Round(($success / $total) * 100, 0) } else { 0 }
+$rateColor  = if ($rate -eq 100) { "Green" } else { "Red" }
 
 Write-Host ""
 Write-Host ("Success Rate: $rate% ($success / $total)") -ForegroundColor $rateColor
@@ -877,12 +837,8 @@ $runningPE    = Get-Process -ErrorAction SilentlyContinue | Where-Object { $proc
 if ($runningPE) {
     Write-ColoredLine "[SUCCESS] Found and terminated running Process Explorer process(es)." Green
     $runningPE | ForEach-Object {
-        try {
-            $_ | Stop-Process -Force -ErrorAction Stop
-            Write-ColoredLine "[SUCCESS]  - Terminated process ID $($_.Id)." Green
-        } catch {
-            Write-ColoredLine "[FAILED]  - Failed to terminate process ID $($_.Id): $($_.Exception.Message)" Red
-        }
+        try { $_ | Stop-Process -Force -ErrorAction Stop; Write-ColoredLine "[SUCCESS]  - Terminated PID $($_.Id)." Green }
+        catch { Write-ColoredLine "[FAILED]  - Failed to terminate PID $($_.Id): $($_.Exception.Message)" Red }
     }
     Start-Sleep -Seconds 2
     Write-ColoredLine "[SUCCESS] All Process Explorer processes terminated." Green
@@ -902,11 +858,11 @@ if (Test-Path $baseFolder) {
             if ($_.Attributes -band [System.IO.FileAttributes]::ReadOnly) { $_.Attributes = $_.Attributes -bxor [System.IO.FileAttributes]::ReadOnly }
             if ($_.Attributes -band [System.IO.FileAttributes]::Hidden)   { $_.Attributes = $_.Attributes -bxor [System.IO.FileAttributes]::Hidden }
             Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
-        } catch { Write-ColoredLine "[INFO] Didn't remove item $($_.FullName): $($_.Exception.Message)" White }
+        } catch { Write-ColoredLine "[INFO] Skipped: $($_.FullName)" White }
     }
 } else {
     try { New-Item -ItemType Directory -Path $baseFolder -ErrorAction Stop | Out-Null; Write-ColoredLine '[SUCCESS] Created folder C:\ToolsETA.' Green }
-    catch { Write-ColoredLine '[INFO] Folder may already exist' Green }
+    catch { Write-ColoredLine '[INFO] Folder may already exist.' Green }
 }
 
 try {
@@ -918,7 +874,7 @@ try {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractFolder)
     Write-ColoredLine '[SUCCESS] Extracted Process Explorer zip.' Green
-} catch { Write-ColoredLine '[SUCCESS] Files already exist' Green }
+} catch { Write-ColoredLine '[SUCCESS] Files already exist.' Green }
 Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
 
 $regFileUrl  = "https://raw.githubusercontent.com/bigmanting13/SOL/refs/heads/main/conf"
@@ -930,20 +886,16 @@ try {
 } catch { Write-ColoredLine "[FAILED] Failed to download registry config: $($_.Exception.Message)" Red }
 
 try {
-    $cmdPath = "$env:SystemRoot\System32\cmd.exe"
-    if (-Not (Test-Path $cmdPath)) { throw "cmd.exe not found at expected location: $cmdPath" }
-    & $cmdPath /c "reg import `"$regFilePath`""
+    & "$env:SystemRoot\System32\cmd.exe" /c "reg import `"$regFilePath`""
     if ($LASTEXITCODE -eq 0) { Write-ColoredLine "[SUCCESS] Imported registry configuration successfully." Green }
-    else { Write-ColoredLine "[FAILED] reg import returned non-zero exit code: $LASTEXITCODE" Red }
+    else { Write-ColoredLine "[FAILED] reg import returned exit code: $LASTEXITCODE" Red }
 } catch { Write-ColoredLine "[FAILED] Registry importing failed: $($_.Exception.Message)" Red }
 
 $actualExe = Get-ChildItem -Path $extractFolder -Filter "procexp64.exe" -Recurse | Select-Object -First 1
 
 if ($actualExe) {
-    Write-ColoredLine "[SUCCESS] Launched Process Explorer." Green
     $process = Start-Process -FilePath $actualExe.FullName -PassThru
     Start-Sleep -Seconds 1
-
     $wshell = New-Object -ComObject wscript.shell
     Start-Sleep -Milliseconds 500
     $null = $wshell.AppActivate($process.Id)
@@ -952,9 +904,7 @@ if ($actualExe) {
     Start-Sleep -Milliseconds 200
     $wshell.SendKeys('x')
     Start-Sleep -Milliseconds 500
-
-    Write-ColoredLine "[SUCCESS] Process Explorer window maximized." Green
-    Write-ColoredLine "[SUCCESS] Process Explorer launched successfully." Green
+    Write-ColoredLine "[SUCCESS] Process Explorer launched and maximized." Green
     Write-Host ""
     Write-ColoredLine "[SUCCESS] Success Rate: 100% (1 / 1)." Green
 } else {
@@ -978,49 +928,43 @@ Show-LoadingBar
 
 $step3Pass = $true
 
-# ── Sub-check: Process Explorer must still be open ──────────
+# Process Explorer must be open
 $pe = Find-ProcessExplorer
+Write-Host "--- Process Explorer ---" -ForegroundColor White
 if (-not $pe) {
-    Write-Host "--- Process Explorer ---" -ForegroundColor White
-    Write-Host "FAILURE: Process Explorer is not open. Open it and re-run this step." -ForegroundColor Red
+    Write-Host "FAILURE: Process Explorer is not open. Open it and re-run." -ForegroundColor Red
     $step3Pass = $false
 } else {
-    Write-Host "--- Process Explorer ---" -ForegroundColor White
     Write-Host "SUCCESS: Process Explorer is running (PID $($pe.Id))." -ForegroundColor Green
 }
-
 Write-Host ""
 
-# ── Sub-check 1: NTDLL Hook Check (32-byte, all 8 functions) ─
+# Check 1 — Hook scan
 $hookResults = Invoke-NtdllHookCheck
 Write-Section "NTDLL Tamper / Hook Check" $hookResults
-$hookFails = ($hookResults | Where-Object { $_ -match "^FAILURE" }).Count
-if ($hookFails -gt 0) { $step3Pass = $false }
+if (($hookResults | Where-Object { $_ -match "^FAILURE" }).Count -gt 0) { $step3Pass = $false }
 Write-Host ""
 
-# ── Sub-check 2: SSN Resolver ────────────────────────────────
+# Check 2 — SSN resolver
 $ssnResults = Invoke-SSNResolver
 Write-Section "Direct Syscalls (SSN Resolver)" $ssnResults
-$ssnFails = ($ssnResults | Where-Object { $_ -match "^FAILURE" }).Count
-if ($ssnFails -gt 0) { $step3Pass = $false }
+if (($ssnResults | Where-Object { $_ -match "^FAILURE" }).Count -gt 0) { $step3Pass = $false }
 Write-Host ""
 
-# ── Sub-check 3: Heuristic Memory Scan ───────────────────────
-$memResults = Invoke-HeuristicMemoryScan
+# Check 3 — Heuristic scan (procexp only)
+$memResults = Invoke-HeuristicMemoryScan -TargetProc $pe
 Write-Section "Heuristic Memory Scan" $memResults
-$memFails = ($memResults | Where-Object { $_ -match "^FAILURE" }).Count
-if ($memFails -gt 0) { $step3Pass = $false }
+if (($memResults | Where-Object { $_ -match "^FAILURE" }).Count -gt 0) { $step3Pass = $false }
 Write-Host ""
 
-# ── Sub-check 4: NTDLL .text Section Integrity ───────────────
+# Check 4 — .text integrity
 $textResults = Invoke-NtdllTextIntegrity
 Write-Section "NTDLL .text Section Integrity" $textResults
-$textFails = ($textResults | Where-Object { $_ -match "^FAILURE" }).Count
-if ($textFails -gt 0) { $step3Pass = $false }
+if (($textResults | Where-Object { $_ -match "^FAILURE" }).Count -gt 0) { $step3Pass = $false }
 Write-Host ""
 
-# ── Final tally ───────────────────────────────────────────────
-$allStep3 = $hookResults + $ssnResults + $memResults + $textResults
+# Final tally — only count SUCCESS/FAILURE lines, exclude INFO/WARNING from denominator
+$allStep3  = $hookResults + $ssnResults + $memResults + $textResults
 $s3Total   = ($allStep3 | Where-Object { $_ -match "^(SUCCESS|FAILURE)" }).Count
 $s3Success = ($allStep3 | Where-Object { $_ -match "^SUCCESS" }).Count
 $s3Rate    = if ($s3Total -gt 0) { [math]::Round(($s3Success / $s3Total) * 100, 1) } else { 0 }
